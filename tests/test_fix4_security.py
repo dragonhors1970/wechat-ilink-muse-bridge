@@ -569,7 +569,8 @@ class SecretsTest(unittest.TestCase):
     def test_client_id_is_32_hex(self):
         seen = {}
 
-        def fake_api(method, path, body=None, token=None, timeout=None):
+        def fake_api(method, path, body=None, token=None, timeout=None,
+                     **kwargs):
             seen["client_id"] = body["msg"]["client_id"]
             return {"code": 0, "message_id": "m1"}
 
@@ -656,7 +657,8 @@ class LoginRedactionTest(unittest.TestCase):
     def test_qrcode_and_verify_code_are_quoted(self):
         seen = []
 
-        def fake_api(method, path, body=None, token=None, timeout=None):
+        def fake_api(method, path, body=None, token=None, timeout=None,
+                     **kwargs):
             seen.append(path)
             return {"status": "canceled"}
 

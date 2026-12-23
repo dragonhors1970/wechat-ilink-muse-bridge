@@ -25,8 +25,19 @@ python3 ilink.py qrcode        # prints the path of a QR image file
 python3 ilink.py login <qrcode-id>
 ```
 
-Show the QR image to the user and wait for them to scan and confirm in
-WeChat. On success the session is saved to `$ILINK_DATA_DIR/session.json`.
+Show the QR image to the user, with a “打开微信授权页” (open the WeChat
+authorization page) link directly below it pointing at the `QR_URL`
+the command printed, and wait for them to scan and confirm in WeChat.
+If scanning the image says “二维码已过期” (QR code expired), tell the
+user to open that “打开微信授权页” link below the QR code and scan
+the QR code shown on the page that pops up instead of re-scanning the
+same image. The QR lives only ~2 minutes; `login` auto-refreshes it
+(up to 20 times, each refresh re-renders `qrcode.png` and prints
+`QR_REFRESHED:<n>`), so watch the login output / image mtime and
+re-send the fresh image plus its new authorization-page link whenever
+it refreshes. Prefer a long login window, e.g.
+`python3 ilink.py login <qrcode-id> 900`. On success the session is
+saved to `$ILINK_DATA_DIR/session.json`.
 That file is a **login credential**: keep it local, never commit it, never
 send it anywhere.
 

@@ -96,9 +96,10 @@ class LoginCompletionTest(unittest.TestCase):
         self.assertEqual(read_session()["bot_token"], "tok-2")
 
     def test_expired_refresh_capped(self):
-        SCRIPT["statuses"] = [{"status": "expired"}] * 5
+        # Refresh cap is 20 (issue #3 fix): the 21st expiry fails.
+        SCRIPT["statuses"] = [{"status": "expired"}] * 25
         SCRIPT["qrcodes"] = [{"qrcode": f"QR-{i}",
-                              "qrcode_img_content": ""} for i in range(3)]
+                              "qrcode_img_content": ""} for i in range(20)]
         code, out = run_login()
         self.assertEqual(code, 1)
         self.assertIn("LOGIN_FAILED:expired", out)

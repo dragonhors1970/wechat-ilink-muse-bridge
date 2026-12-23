@@ -3213,16 +3213,37 @@ def headers(token=None):
         "Content-Type": "application/json",
         "AuthorizationType": "ilink_bot_token",
         "X-WECHAT-UIN": base64.b64encode(uin.encode()).decode(),
+        # Fix for issue #3 (2026-12-23): Tencent's
+        # official @tencent-weixin/openclaw-weixin plugin sends
+        # these two app headers on every request; without them the
+        # QR codes issued here show "二维码已过期" on the phone
+        # immediately. ClientVersion is 0x00MMNNPP as decimal:
+        # 132106 = 0x02040A = plugin 2.4.10.
+        "iLink-App-Id": "bot",
+        "iLink-App-ClientVersion": "132106",
     }
     if token:
         h["Authorization"] = f"Bearer {token}"
     return h
 
 
-def api(method, path, body=None, token=None, timeout=40):
+def app_headers():
+    """Only the two app headers. Fix for issue #3 (2026-12-23): the
+    official plugin's QR-status GET sends just these (no
+    AuthorizationType / X-WECHAT-UIN / Content-Type)."""
+    return {
+        "iLink-App-Id": "bot",
+        "iLink-App-ClientVersion": "132106",
+    }
+
+
+def api(method, path, body=None, token=None, timeout=40, app_only=False):
     url = f"{BASE_URL}/{path}"
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers(token), method=method)
+    req = urllib.request.Request(
+        url, data=data,
+        headers=app_headers() if app_only else headers(token),
+        method=method)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return json.loads(r.read().decode())
 
@@ -3249,8 +3270,16 @@ def save_session(s):
 
 
 def _fetch_qrcode():
-    """Fetch a fresh QR code. Returns the raw get_bot_qrcode response."""
-    return api("GET", "ilink/bot/get_bot_qrcode?bot_type=3")
+    """Fetch a fresh QR code. Returns the raw get_bot_qrcode response.
+
+    Fix for issue #3 (2026-12-23): the official
+    plugin POSTs here with a local_token_list body (recent local
+    bot_tokens, empty when none); the old GET issued QR codes the
+    phone immediately reported as expired.
+    """
+    token = load_session().get("bot_token")
+    return api("POST", "ilink/bot/get_bot_qrcode?bot_type=3",
+               {"local_token_list": [token] if token else []})
 
 
 def _print_qrcode(data):
@@ -3285,6 +3314,20 @@ def _print_qrcode(data):
         print(f"QR_IMAGE:{path}")
     elif img.startswith("http"):
         print(f"QR_URL:{img}")
+        # Fix for issue #3 (2026-12-23): the server returns a URL, not an
+        # image, and the QR expires in ~2 minutes. Render qrcode.png
+        # here (initial fetch AND every auto-refresh in cmd_login) so
+        # the operator/agent always has a current image to show the
+        # user; a watcher on the file's mtime delivers refreshes.
+        try:
+            import qrcode as _qrcode_lib
+            os.makedirs(BRIDGE, exist_ok=True)
+            path = os.path.join(BRIDGE, "qrcode.png")
+            _qrcode_lib.make(img, box_size=12, border=3).save(path)
+            os.chmod(path, 0o600)
+            print(f"QR_IMAGE:{path}", flush=True)
+        except Exception as e:
+            print(f"QR_IMAGE_FAILED:{type(e).__name__}", flush=True)
     # L-01: the QR id IS a login credential. Print it in full only
     # on an interactive terminal (the operator needs it for the
     # `login <qrcode>` argument); when stdout is piped or logged,
@@ -3394,7 +3437,13 @@ def cmd_login(qrcode, wait_secs=300):
                    f"{quote(qrcode, safe='')}")
             if verify_code:
                 url += f"&verify_code={quote(verify_code, safe='')}"
-            st = api("GET", url, timeout=35)
+            # NOTE (2026-12-23): an 8s client-side abort of this
+            # ~31s long-poll was tried and every QR then showed
+            # "二维码已过期" on the phone immediately, while the
+            # original 35s poll at least registered "scaned" once.
+            # Dropping the held connection may invalidate the QR
+            # session server-side; keep the official-style 35s.
+            st = api("GET", url, timeout=35, app_only=True)
         except Exception as e:
             print(f"STATUS_ERROR:{e}", flush=True)
             time.sleep(3)
@@ -3440,13 +3489,19 @@ def cmd_login(qrcode, wait_secs=300):
             time.sleep(2)
             continue
         if status == "expired":
-            if refreshes >= 3:
+            # Fix for issue #3 (2026-12-23): cap raised 3 -> 20 and each
+            # refresh renders a fresh qrcode.png (see _print_qrcode)
+            # plus a QR_REFRESHED marker, so a long login window
+            # (e.g. login <code> 900) keeps issuing deliverable
+            # codes instead of dying after the third expiry.
+            if refreshes >= 20:
                 print("LOGIN_FAILED:expired")
                 return 1
             refreshes += 1
             try:
                 data = _fetch_qrcode()
                 qrcode = _print_qrcode(data)
+                print(f"QR_REFRESHED:{refreshes}", flush=True)
             except Exception as e:
                 print(f"QR_REFRESH_ERROR:{e}", flush=True)
                 return 1
