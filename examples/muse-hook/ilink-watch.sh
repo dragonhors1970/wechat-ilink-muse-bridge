@@ -555,7 +555,17 @@ if [ -s "$PENDING" ]; then
     if warm_alive; then
       log "warm worker on duty, $cnt pending left to it"
       silent "warm worker on duty"
+    elif [ $((NOW - $(astate pending_wake_last))) -lt 240 ]; then
+      # 节流（2026-12-25 实测教训）：pending 未被认领期间每 5 秒 wake 一次，
+      # worker 冷启动读上下文远超 5 秒，于是一批消息唤醒几十上百个重复
+      # worker（当天 368 次 wake 里 359 次是这种重复），积压的重复 worker
+      # 几小时后才运行、发现队列已空，误报「消息可能丢失」。新消息落盘时
+      # 的 new_wechat_messages wake 不节流、照常立即唤醒并刷新此时间戳；
+      # 这里只压「已唤醒、等认领」的重复 wake，240 秒没人认领再补唤醒一次
+      # （worker 真死了最迟 4 分钟被重新唤醒，另有 pending watchdog 兜底）。
+      silent "pending wake throttled (worker already woken)"
     else
+      aset pending_wake_last "$NOW"
       wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
     fi
   else
@@ -733,6 +743,11 @@ else
         tmp="$PENDING.tmp.$$"
         printf '%s' "$out" | jq -c '{msgs}' > "$tmp"
         mv "$tmp" "$PENDING"
+        # Batch audit + dead-letter copy (2026-12-27): journal the
+        # landing and keep a recoverable copy until the worker
+        # reports done, so a claimed-then-vanished batch is provable
+        # and replayable instead of unrecoverable.
+        python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" batch-audit land "$PENDING" >/dev/null 2>&1 || log "batch-audit land failed"
         log "received $cnt messages"
         # Light the "typing..." indicator the moment the batch lands (owner
         # only) instead of waiting for the worker agent to boot — the worker's
@@ -759,6 +774,9 @@ else
           log "warm worker on duty, batch left to it"
           silent "warm worker on duty"
         else
+          # 刷新 pending 节流时间戳：落盘这一唤醒算第一次，之后 240 秒内
+          # pending 分支不再重复 wake（见 pending 分支节流注释）。
+          aset pending_wake_last "$(date +%s)"
           wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra}"
         fi
       fi

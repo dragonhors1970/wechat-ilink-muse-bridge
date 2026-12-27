@@ -34,6 +34,12 @@ Usage:
   ilink.py version-check [--notify]  # compare local VERSION with the latest release tag (exit 0 ok / 1 fail; a failed fetch falls back to the cached tag and says so)
   ilink.py update-to <tag> [--hook-dir <dir>]  # install a release tag: download + verify first, then atomic swap with backups (exit 0 ok / 1 fail)
   ilink.py update-offer-check [owner_id]  # validate the update_offer marker: fresh (24h) + sender is a notified owner (exit 0 valid / 1 invalid; run before installing on a bare 'yes')
+  ilink.py batch-audit land|claim|done <queue_file>  # journal a batch (dead-letter copy kept until done)
+  ilink.py batch-audit sweep [--max-age N]  # replay stranded batches to pending (dispatcher, every round)
+  ilink.py batch-audit status [--hours N]  # landed/claimed/done/replayed counts + open batches
+  ilink.py reminder add <epoch> <text...>  # store a reminder (dispatcher fires it via proactive push)
+  ilink.py reminder list|cancel <id>|fire  # list / cancel / fire due reminders (fire = dispatcher)
+  ilink.py quick <keyword>  # exact-match quick command from local quick-commands.json (exit 3 = no match)
   ilink.py stats  # offline snapshot: today's exchanges/sends, ledger, quote cache, media, session, queue (exit 0)
   ilink.py preflight  # pre-login env check: Python, cryptography, network, writable dirs (exit 0 ok / 1 fail)
   ilink.py proactive-video <to> <path>    # proactive video via cached ctx
@@ -58,6 +64,7 @@ from collections import Counter
 import contextlib
 from datetime import datetime
 import functools
+import hashlib
 import inspect
 import io
 import ipaddress
@@ -67,6 +74,7 @@ import random
 import re
 import secrets
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -5429,6 +5437,7 @@ def _daemon_land_batch(state_dir, payload):
     # so a slow typing cannot push the heartbeat past the hook's
     # 60s stale threshold and trip a spurious daemon_stale alert.
     _atomic_write(pending, lambda f: json.dump({"msgs": msgs}, f, ensure_ascii=False))
+    batch_audit_land(msgs)
     _daemon_log(state_dir, f"received {len(msgs)} message(s)")
     owner = _daemon_load_owner_id()
     sender = (msgs[0] or {}).get("from_user_id") if msgs else ""
@@ -7184,6 +7193,450 @@ def cmd_rollback(hook_dir=None, script_path=None):
     return 0
 
 
+# --- Batch audit + dead-letter replay (2026-12-27) -------------------------
+# Why: a batch that was claimed and then vanished (worker died after
+# deleting processing, or a duplicate wake found an empty queue) left
+# no record at all — neither proof of loss nor the content to recover.
+# Now every landed batch is journalled (batch_audit.jsonl: landed /
+# claimed / done / replayed / stuck) and a copy of its msgs is kept in
+# deadletter/<batch_id>.json until the worker reports done. The
+# dispatcher sweeps every round: a copy whose batch is in neither
+# pending nor processing and is older than the grace window is put
+# back into pending (bounded replays, then DEADLETTER_STUCK for the
+# main chat). Replying is idempotent via the send ledger key, so a
+# replay of an already-replied batch cannot double-send the same key.
+BATCH_AUDIT_FILE = os.path.join(BRIDGE, "batch_audit.jsonl")
+BATCH_AUDIT_CAP = 2000
+DEADLETTER_DIR = os.path.join(BRIDGE, "deadletter")
+DEADLETTER_GRACE_SECS = 900       # claimed batches get 15 min before replay
+DEADLETTER_MAX_REPLAYS = 2        # then it is poison: alert, stop replaying
+REMINDERS_FILE = os.path.join(BRIDGE, "reminders.json")
+REMINDER_STATE_FILE = os.path.join(BRIDGE, "reminder_state.json")
+CONTEXT_TOKEN_WARN_AGE = 20 * 3600  # cached context_token lives ~1 day
+QUICK_COMMANDS_FILE = os.path.join(BRIDGE, "quick-commands.json")
+
+
+def _batch_id_of(msgs):
+    ids = sorted(str(m.get("message_id") or "") for m in msgs
+                 if isinstance(m, dict))
+    return hashlib.sha1("|".join(ids).encode()).hexdigest()[:16]
+
+
+def _read_queue_msgs(path):
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        msgs = data.get("msgs") if isinstance(data, dict) else None
+        return msgs if isinstance(msgs, list) else []
+    except Exception:
+        return []
+
+
+def _batch_audit_event(event, batch_id, **fields):
+    try:
+        entry = {"ts": int(time.time()), "event": event,
+                 "batch_id": batch_id}
+        entry.update(fields)
+        fd = os.open(BATCH_AUDIT_FILE,
+                     os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass  # audit must never break the message path
+
+
+def _batch_audit_events():
+    events = []
+    try:
+        with open(BATCH_AUDIT_FILE) as f:
+            for line in f:
+                try:
+                    events.append(json.loads(line))
+                except Exception:
+                    continue
+    except Exception:
+        pass
+    return events
+
+
+def _batch_audit_trim():
+    try:
+        with open(BATCH_AUDIT_FILE) as f:
+            lines = f.readlines()
+        if len(lines) > BATCH_AUDIT_CAP:
+            _atomic_write(BATCH_AUDIT_FILE,
+                          lambda f: f.writelines(lines[-BATCH_AUDIT_CAP:]))
+    except Exception:
+        pass
+
+
+def batch_audit_land(msgs):
+    """Journal a freshly landed batch + keep its dead-letter copy.
+    Idempotent per batch_id: a re-land (cursor re-fetch) refreshes the
+    copy without a second landed event."""
+    if not msgs:
+        return None
+    batch_id = _batch_id_of(msgs)
+    try:
+        os.makedirs(DEADLETTER_DIR, mode=0o700, exist_ok=True)
+        _tighten_dir(DEADLETTER_DIR)
+        path = os.path.join(DEADLETTER_DIR, batch_id + ".json")
+        existed = os.path.exists(path)
+        _atomic_write(path, lambda f: json.dump(
+            {"batch_id": batch_id, "landed_at": int(time.time()),
+             "msgs": msgs}, f, ensure_ascii=False))
+        if not existed:
+            _batch_audit_event(
+                "landed", batch_id, count=len(msgs),
+                msg_ids=[str(m.get("message_id") or "") for m in msgs
+                         if isinstance(m, dict)])
+    except Exception:
+        pass
+    return batch_id
+
+
+def cmd_batch_audit(argv):
+    """ilink.py batch-audit land|claim|done <queue_file>
+       ilink.py batch-audit sweep [--max-age SECS]
+       ilink.py batch-audit status [--hours N]"""
+    sub = argv[2] if len(argv) > 2 else ""
+    if sub in ("land", "claim", "done"):
+        if len(argv) < 4:
+            print(f"usage: ilink.py batch-audit {sub} <queue_file>",
+                  file=sys.stderr)
+            return 2
+        msgs = _read_queue_msgs(argv[3])
+        if not msgs:
+            print("BATCH_AUDIT_EMPTY")
+            return 1
+        batch_id = _batch_id_of(msgs)
+        if sub == "land":
+            batch_audit_land(msgs)
+        elif sub == "claim":
+            _batch_audit_event("claimed", batch_id, count=len(msgs))
+        else:
+            _batch_audit_event("done", batch_id, count=len(msgs))
+            try:
+                os.unlink(os.path.join(DEADLETTER_DIR,
+                                       batch_id + ".json"))
+            except OSError:
+                pass
+        print(f"BATCH_AUDIT_{sub.upper()}:{batch_id}")
+        return 0
+    if sub == "sweep":
+        max_age = DEADLETTER_GRACE_SECS
+        args = argv[3:]
+        for i, a in enumerate(args):
+            if a == "--max-age" and i + 1 < len(args):
+                parsed = _int_arg(args[i + 1],
+                                  "ilink.py batch-audit sweep [--max-age N]",
+                                  min_value=0)
+                if parsed is None:
+                    return 2
+                max_age = parsed
+        return _batch_audit_sweep(max_age)
+    if sub == "status":
+        hours = 24
+        args = argv[3:]
+        for i, a in enumerate(args):
+            if a == "--hours" and i + 1 < len(args):
+                parsed = _int_arg(args[i + 1],
+                                  "ilink.py batch-audit status [--hours N]",
+                                  min_value=0)
+                if parsed is None:
+                    return 2
+                hours = parsed
+        return _batch_audit_status(hours)
+    print("usage: ilink.py batch-audit land|claim|done <queue_file> | "
+          "sweep [--max-age N] | status [--hours N]", file=sys.stderr)
+    return 2
+
+
+def _batch_audit_sweep(max_age):
+    """Replay dead-letter batches that are nowhere in the queues.
+    Prints DEADLETTER_REPLAYED / DEADLETTER_STUCK lines for the
+    dispatcher; silence means nothing was stranded."""
+    _batch_audit_trim()
+    if not os.path.isdir(DEADLETTER_DIR):
+        return 0
+    state_dir = _hook_state_dir()
+    pending = os.path.join(state_dir, "ilink-pending.json")
+    processing = os.path.join(state_dir, "ilink-processing.json")
+    live_ids = set()
+    for path in (pending, processing):
+        msgs = _read_queue_msgs(path)
+        if msgs:
+            live_ids.add(_batch_id_of(msgs))
+    events = _batch_audit_events()
+    replays = Counter(e.get("batch_id") for e in events
+                      if e.get("event") == "replayed")
+    last_alert = {}
+    for e in events:
+        if e.get("event") == "stuck":
+            last_alert[e.get("batch_id")] = e.get("ts") or 0
+    now = int(time.time())
+    for name in sorted(os.listdir(DEADLETTER_DIR)):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(DEADLETTER_DIR, name)
+        try:
+            with open(path) as f:
+                record = json.load(f)
+            msgs = record["msgs"]
+            landed_at = int(record.get("landed_at") or 0)
+        except Exception:
+            continue
+        batch_id = name[:-5]
+        if batch_id in live_ids or now - landed_at < max_age:
+            continue
+        if replays.get(batch_id, 0) >= DEADLETTER_MAX_REPLAYS:
+            if now - last_alert.get(batch_id, 0) >= 3600:
+                _batch_audit_event("stuck", batch_id, count=len(msgs))
+                print(f"DEADLETTER_STUCK:{batch_id}:{len(msgs)}")
+            continue
+        if _read_queue_msgs(pending):
+            continue  # queue busy; retry next sweep, never overwrite
+        try:
+            _atomic_write(pending, lambda f: json.dump(
+                {"msgs": msgs}, f, ensure_ascii=False))
+        except Exception as e:
+            print(f"DEADLETTER_REPLAY_FAILED:{batch_id}:{type(e).__name__}")
+            continue
+        # Refresh landed_at so the replay gets a full grace window.
+        record["landed_at"] = now
+        try:
+            _atomic_write(path, lambda f: json.dump(
+                record, f, ensure_ascii=False))
+        except Exception:
+            pass
+        _batch_audit_event("replayed", batch_id, count=len(msgs),
+                           attempt=replays.get(batch_id, 0) + 1)
+        print(f"DEADLETTER_REPLAYED:{batch_id}:{len(msgs)}")
+    return 0
+
+
+def _batch_audit_status(hours):
+    since = int(time.time()) - hours * 3600
+    events = [e for e in _batch_audit_events()
+              if (e.get("ts") or 0) >= since]
+    counts = Counter(e.get("event") for e in events)
+    open_batches = []
+    if os.path.isdir(DEADLETTER_DIR):
+        for name in sorted(os.listdir(DEADLETTER_DIR)):
+            if name.endswith(".json"):
+                open_batches.append(name[:-5])
+    print(f"batch-audit last {hours}h: landed={counts.get('landed', 0)} "
+          f"claimed={counts.get('claimed', 0)} done={counts.get('done', 0)} "
+          f"replayed={counts.get('replayed', 0)} "
+          f"stuck={counts.get('stuck', 0)} open={len(open_batches)}")
+    for batch_id in open_batches:
+        print(f"open batch {batch_id}")
+    return 0
+
+
+# --- Reminders (2026-12-27) -------------------------------------------------
+# The owner sets a reminder in WeChat; the worker stores it here with
+# `reminder add`, and the dispatcher fires due ones every round via
+# proactive push. A failed fire is NOT silent: it prints
+# REMINDER_FAILED:<id>:<reason>:<text> so the dispatch agent reports
+# it in the main chat (second channel), and it retries once the
+# cached context_token has been refreshed by a newer inbound message.
+# While a future reminder exists and the cached context_token ages
+# past CONTEXT_TOKEN_WARN_AGE, one WeChat warning per token
+# generation asks the owner to send any message to renew it.
+
+def _load_reminders():
+    try:
+        with open(REMINDERS_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _save_reminders(rows):
+    _atomic_write(REMINDERS_FILE,
+                  lambda f: json.dump(rows, f, ensure_ascii=False))
+
+
+def _load_reminder_state():
+    try:
+        with open(REMINDER_STATE_FILE) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_reminder_state(state):
+    _atomic_write(REMINDER_STATE_FILE,
+                  lambda f: json.dump(state, f, ensure_ascii=False))
+
+
+def cmd_reminder(argv):
+    """ilink.py reminder add <epoch> <text...>
+       ilink.py reminder list | cancel <id> | fire"""
+    sub = argv[2] if len(argv) > 2 else ""
+    if sub == "add":
+        if len(argv) < 5:
+            print("usage: ilink.py reminder add <epoch> <text...>",
+                  file=sys.stderr)
+            return 2
+        due = _int_arg(argv[3], "ilink.py reminder add <epoch> <text...>",
+                       min_value=0)
+        if due is None:
+            return 2
+        text = " ".join(argv[4:]).strip()
+        if not text:
+            print("REMINDER_EMPTY_TEXT")
+            return 1
+        rows = _load_reminders()
+        rid = "r" + secrets.token_hex(4)
+        rows.append({"id": rid, "due": due, "text": text,
+                     "created": int(time.time()), "status": "pending"})
+        _save_reminders(rows)
+        when = datetime.fromtimestamp(due).strftime("%Y-%m-%d %H:%M")
+        print(f"REMINDER_SET:{rid}:{when}")
+        return 0
+    if sub == "list":
+        rows = [r for r in _load_reminders()
+                if r.get("status") in ("pending", "failed")]
+        if not rows:
+            print("REMINDERS_NONE")
+            return 0
+        for r in sorted(rows, key=lambda x: x.get("due") or 0):
+            when = datetime.fromtimestamp(
+                r.get("due") or 0).strftime("%Y-%m-%d %H:%M")
+            print(f"{r.get('id')} {when} [{r.get('status')}] {r.get('text')}")
+        return 0
+    if sub == "cancel":
+        if len(argv) < 4:
+            print("usage: ilink.py reminder cancel <id>", file=sys.stderr)
+            return 2
+        rows = _load_reminders()
+        hit = False
+        for r in rows:
+            if r.get("id") == argv[3] and r.get("status") in (
+                    "pending", "failed"):
+                r["status"] = "cancelled"
+                hit = True
+        _save_reminders(rows)
+        print(f"REMINDER_CANCELLED:{argv[3]}" if hit
+              else f"REMINDER_NOT_FOUND:{argv[3]}")
+        return 0 if hit else 1
+    if sub == "fire":
+        return _reminder_fire()
+    print("usage: ilink.py reminder add <epoch> <text...> | list | "
+          "cancel <id> | fire", file=sys.stderr)
+    return 2
+
+
+def _reminder_fire():
+    now = int(time.time())
+    rows = _load_reminders()
+    owner = _daemon_load_owner_id()
+    contacts = load_contacts()
+    ctx_updated = int((contacts.get(owner) or {}).get("updated_at") or 0)
+    changed = False
+    for r in rows:
+        if r.get("status") == "failed":
+            # Retry only after the owner chatted again (fresh
+            # context_token); otherwise every dispatch round would
+            # hammer a dead token.
+            if ctx_updated <= int(r.get("failed_at") or 0):
+                continue
+            r["status"] = "pending"
+            changed = True
+        if r.get("status") != "pending" or (r.get("due") or 0) > now:
+            continue
+        if not owner:
+            print(f"REMINDER_FAILED:{r.get('id')}:no_owner:{r.get('text')}")
+            continue
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = cmd_proactive(owner, f"⏰ 提醒：{r.get('text')}",
+                               key=f"reminder-{r.get('id')}")
+        if rc == 0:
+            r["status"] = "done"
+            r["sent_at"] = now
+            print(f"REMINDER_SENT:{r.get('id')}")
+        else:
+            r["status"] = "failed"
+            r["failed_at"] = now
+            print(f"REMINDER_FAILED:{r.get('id')}:proactive_rc{rc}:"
+                  f"{r.get('text')}")
+        changed = True
+    if changed:
+        _save_reminders(rows)
+    # Context-token aging warning: only matters when something is
+    # scheduled to be pushed later (pending/failed reminders).
+    future = [r for r in rows if r.get("status") in ("pending", "failed")]
+    if future and owner and ctx_updated:
+        age = now - ctx_updated
+        state = _load_reminder_state()
+        if (age >= CONTEXT_TOKEN_WARN_AGE
+                and state.get("warned_for") != ctx_updated):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cmd_proactive(
+                    owner,
+                    "提醒：主动推送凭证快过期了（约一天有效）。"
+                    "你随手回我一句，就能续上，后面的提醒和定时推送才发得出来。",
+                    key=f"ctx-warn-{ctx_updated}")
+            state["warned_for"] = ctx_updated
+            _save_reminder_state(state)
+            if rc != 0:
+                print(f"CONTEXT_TOKEN_AGING:{age // 3600}h:push_failed")
+            else:
+                print(f"CONTEXT_TOKEN_AGING:{age // 3600}h:warned")
+    return 0
+
+
+# --- Quick commands (2026-12-27) --------------------------------------------
+# Exact-match keywords the owner can send in WeChat for a deterministic
+# answer without a full agent turn. The mapping lives in a LOCAL config
+# file (quick-commands.json in the data dir, never committed):
+#   {"签到": {"cmd": ["python3", "/path/checkin.py"], "timeout": 30}}
+# Commands are fixed argv from that file — message text is never
+# interpolated into a shell. No match exits 3 so the worker falls
+# through to a normal reply.
+
+def cmd_quick(argv):
+    if len(argv) < 3:
+        print("usage: ilink.py quick <keyword>", file=sys.stderr)
+        return 2
+    keyword = " ".join(argv[2:]).strip()
+    try:
+        with open(QUICK_COMMANDS_FILE) as f:
+            config = json.load(f)
+    except Exception:
+        config = {}
+    entry = config.get(keyword) if isinstance(config, dict) else None
+    if not entry:
+        print("QUICK_NO_MATCH")
+        return 3
+    cmd = entry.get("cmd") if isinstance(entry, dict) else None
+    if not isinstance(cmd, list) or not cmd:
+        print("QUICK_BAD_CONFIG")
+        return 1
+    timeout = entry.get("timeout") or 30
+    try:
+        proc = subprocess.run([str(c) for c in cmd], capture_output=True,
+                              text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"QUICK_TIMEOUT:{keyword}")
+        return 1
+    except Exception as e:
+        print(f"QUICK_ERROR:{keyword}:{type(e).__name__}")
+        return 1
+    out = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not out:
+        err = (proc.stderr or "").strip().splitlines()
+        print(f"QUICK_FAILED:{keyword}:"
+              f"{err[-1] if err else 'exit ' + str(proc.returncode)}")
+        return 1
+    print(out[:3500])
+    return 0
+
+
 def cmd_stats():
     """Offline snapshot from local files only (no server calls, so it
     works while the bridge is down). Today's chatlog exchanges and
@@ -7438,6 +7891,12 @@ def main(argv):
             if a == "--hook-dir" and i + 1 < len(args):
                 hook_dir = args[i + 1]
         return cmd_rollback(hook_dir=hook_dir)
+    if cmd == "batch-audit":
+        return cmd_batch_audit(argv)
+    if cmd == "reminder":
+        return cmd_reminder(argv)
+    if cmd == "quick":
+        return cmd_quick(argv)
     if cmd == "stats":
         return cmd_stats()
     if cmd == "preflight":
@@ -7599,6 +8058,7 @@ def main(argv):
           "rotate-chatlog append-chatlog rollback stats preflight "
           "prune-media version-check update-to update-offer-check "
           "subscribe unsubscribe send proactive typing warm-typing "
+          "batch-audit reminder quick "
           "daemon send-image send-file send-video send-voice "
           "proactive-image proactive-file proactive-video "
           "proactive-voice)", file=sys.stderr)

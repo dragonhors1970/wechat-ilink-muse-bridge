@@ -120,6 +120,37 @@ atomic `mv`. When woken, handle the batch under this contract:
   one, so the batch would be re-queued and a second worker could reply
   to it too. The first touch is mandatory; the periodic ones are what
   keep a slow turn from being recycled.
+- Batch audit (claim/done bookkeeping): every landed batch is
+  journalled with a dead-letter copy kept until done. Right after the
+  claim `mv`, run `ilink.py batch-audit claim <processing_file>`;
+  after the reply is sent and the processing file is cleaned up, run
+  `ilink.py batch-audit done <processing_file>` BEFORE deleting it
+  (done needs the file to compute the batch id; it removes the
+  dead-letter copy). If you wake and find neither pending nor
+  processing, do NOT report a possibly lost message on that alone:
+  run `ilink.py batch-audit status` first — a batch counted landed
+  and done was handled by another worker (duplicate wake); an open
+  batch older than the grace window will be replayed into pending by
+  the dispatcher's sweep automatically. Only an open batch that the
+  sweep reports `DEADLETTER_STUCK` (replays exhausted) is a real
+  loss to report, with its content still in `deadletter/`.
+- Quick commands (check BEFORE composing a normal reply): when the
+  owner's message is exactly a short keyword (e.g. `签到` / `模型` /
+  `状态` / `提醒`), run `ilink.py quick <keyword>`. Exit 0: reply
+  with its output as-is (trim only if absurdly long). Exit 3
+  (`QUICK_NO_MATCH`): not a quick command, compose normally. The
+  mapping is a local `quick-commands.json` in the data dir; never
+  invent a command or interpolate message text into one.
+- Reminders: when the owner asks to be reminded at a time
+  ("明天 9 点提醒我开会"), convert to an epoch (Asia/Shanghai unless
+  stated otherwise) and run `ilink.py reminder add <epoch> <text>`;
+  confirm in the reply with the exact date/time and text. `提醒列表`
+  / "我有哪些提醒" -> `ilink.py reminder list`; cancelling ->
+  `ilink.py reminder cancel <id>`. The dispatcher fires due
+  reminders by proactive push; a failure prints REMINDER_FAILED with
+  the text for the main chat to relay (second channel) and retries
+  after the owner next chats. Never promise a reminder for a time
+  already past — say so and ask for a new time.
 - One composed response per burst: before sending, re-check the
   pending file; if newer messages arrived while you composed, merge
   them and re-compose against the newest context (max 3 rounds).
@@ -327,9 +358,14 @@ every 2 minutes — instead of eight separate jobs. The dispatcher
 (`examples/muse-hook/ilink-dispatch.sh`) only decides what is due and
 runs it; it does not reimplement any subtask:
 
-- Script subtasks run directly: keeper (every round), pending watchdog
-  and warm-typing (every 5 minutes), liveness watchdog (every 15
-  minutes), chatlog rotation (monthly, 1st 03:54).
+- Script subtasks run directly: keeper, dead-letter sweep
+  (`batch-audit sweep`) and reminder firing (`reminder fire`) every
+  round; pending watchdog and warm-typing (every 5 minutes),
+  liveness watchdog (every 15 minutes), chatlog rotation (monthly,
+  1st 03:54). DEADLETTER_REPLAYED / DEADLETTER_STUCK /
+  REMINDER_SENT / REMINDER_FAILED / CONTEXT_TOKEN_AGING lines pass
+  through: report DEADLETTER_STUCK and REMINDER_FAILED (with the
+  reminder text) in the main chat; the rest are informational.
 - Thinking subtasks print `DUE:<task>` when due and the cron's agent
   does them by the old rules, then confirms with
   `ilink-dispatch.sh --mark-done <task>`: reminder watch (every

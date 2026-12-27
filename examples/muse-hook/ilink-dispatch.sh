@@ -75,7 +75,7 @@ ILINK_PY=(${ILINK_DISPATCH_ILINK_PY:-python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}"
 NOW=$(date +%s)
 mkdir -p "$STATE_DIR"
 
-TASKS="keeper pending-watchdog warm-typing watchdog reminder-watch context-refresh memory-merge chatlog-rotate"
+TASKS="keeper batch-audit-sweep reminder-fire pending-watchdog warm-typing watchdog reminder-watch context-refresh memory-merge chatlog-rotate"
 
 # --- 状态文件读写（原子替换；文件损坏时视为全 0，下轮全部到期跑一次）---
 state_get() {
@@ -159,6 +159,14 @@ run_due_task() { # <key> <cmd...>
 
 # --- 每轮必跑：keeper（unit 恢复 + pending 唤醒）---
 run_due_task keeper "${KEEPER_CMD[@]}"
+
+# --- 每轮必跑：死信重放 + 提醒触发（2026-12-27）---
+# batch-audit sweep 把认领后消失的批次放回 pending（有界重放，超限
+# 打印 DEADLETTER_STUCK）；reminder fire 到点主动推送提醒，失败打印
+# REMINDER_FAILED 带原文，由 cron agent 在主聊天补报（双通道，不静默）。
+# 两者正常时零输出。
+run_due_task batch-audit-sweep "${ILINK_PY[@]}" batch-audit sweep
+run_due_task reminder-fire "${ILINK_PY[@]}" reminder fire
 
 # --- 满 5 分钟：pending 看门狗 + warm-typing ---
 if due_interval pending-watchdog 300; then
